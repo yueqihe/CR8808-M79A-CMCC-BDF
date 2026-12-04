@@ -1,0 +1,62 @@
+{
+  "build_id": "RA81-1.0.68-CR8808-M79A-CMCC-BDF-20261130-test1",
+  "base_image_sha256": "da4eabb4fa02789f8dfed4d6421e8e7c384a956c3011194f14905655f0646409",
+  "image": "RA81_1.0.68_M79A_CMCC_BDF.ubi",
+  "image_size": 23461888,
+  "image_sha256": "edbd875df3d469cee89349fba033a5327b76291b4723c3d5c9ffd8824e3e8553",
+  "image_md5": "d72e31b7d40353d252e0c5ba1790fde2",
+  "rootfs_sha256": "f88a4264399f8e247c3f03896f0b176c67e02d3120ff1dbe7fef4fac140a2cda",
+  "rootfs_size": 18817024,
+  "kernel_volume_sha256": "93f16cece71bdff60e1b0cc7811b319ae2e950c881409ad5613b59d009809a3f",
+  "geometry": {
+    "peb": 131072,
+    "leb": 126976,
+    "vid_offset": 2048,
+    "data_offset": 4096
+  },
+  "volumes": {
+    "0": [
+      "kernel",
+      28
+    ],
+    "1": [
+      "ubi_rootfs",
+      149
+    ]
+  },
+  "changed_files": [
+    "lib/firmware/IPQ5018/WIFI_FW/bdwlan.b24",
+    "lib/firmware/IPQ5018/WIFI_FW/qcn6122/bdwlan.b60"
+  ],
+  "added_files": [
+    "usr/share/cr8808-m79a-firmware.json"
+  ],
+  "original_file_count": 4009,
+  "output_file_count": 4010,
+  "all_other_files_and_metadata_identical": true,
+  "original_ubi_sha256": "75dbf883b32733240fae2ffb71290bebe04a98d7ed2845c1c1b7cad17bda73cc",
+  "rootfs_source_matches_pinned_official_image": true,
+  "ra81_boot_partition_md5": {
+    "/dev/mtd1ro": "b0f502a9a54b23f000e40cb0375b2ba8",
+    "/dev/mtd11ro": "debdbe88a37edc81779542770e341390",
+    "/dev/mtd12ro": "debdbe88a37edc81779542770e341390"
+  },
+  "embedded_bdf_md5": {
+    "/lib/firmware/IPQ5018/WIFI_FW/bdwlan.b24": "f504b3b52971e2cfe1042f8ddee329cb",
+    "/lib/firmware/IPQ5018/WIFI_FW/qcn6122/bdwlan.b60": "ad800cd9cd60f5142cd57a9fd9c7b8d9"
+  },
+  "driver_md5": {
+    "/lib/modules/4.4.60/qca_ol.ko": "e9f8cb7305437852df8cf7f295a6fff9",
+    "/lib/modules/4.4.60/umac.ko": "f6255e875c66bf51acec7dfec523264b",
+    "/lib/modules/4.4.60/wifi_3_0.ko": "20c42d3d6d8c40ff78712d945a2cbf20"
+  },
+  "ubi_headers_and_volume_table_crc_verified": true,
+  "kernel_volume_byte_identical": true,
+  "official_tftp_compatible": false,
+  "hardware_flash_tested": false,
+  "validation_scope": "Local reconstruction and exhaustive extracted-file comparison; no flash performed",
+  "installer_variant": "full image and persistent patch using existing SSH access",
+  "user_entry": "开始刷写.cmd",
+  "persistent_patch_sha256": "253dff4a320be2907142ddcf23c7be6ed42158ebbf710de98099a2d2201c6315",
+  "persistent_patch_rootfs_sha256": "8712a0ad432143d0d61f8755ec2bfe1ec29f04413b1cdc65d061d4a1a31e8fe5"
+}

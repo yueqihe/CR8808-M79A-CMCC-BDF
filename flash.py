@@ -1,14 +1,17 @@
 """One-entry SSH installer. --check and --verify never write flash."""
 import argparse
 import base64
+from contextlib import contextmanager
 import datetime
 import getpass
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import select
 import shlex
+import shutil
 import socket
 import sys
 import time
@@ -75,19 +78,47 @@ class SSH:
     def text(self, command, timeout=60):
         return self.run(command, timeout).decode('utf-8', 'replace').strip()
 
-    def upload(self, source, destination):
+    @contextmanager
+    def flash_lock(self):
         channel = self.session.open_session()
-        channel.execute('umask 077; cat > ' + shlex.quote(destination))
-        with source.open('rb') as stream:
-            while True:
-                block = stream.read(65536)
-                if not block:
+        try:
+            channel.execute("flock -xn /tmp/ra81-cmcc-flash.lock sh -c 'echo LOCKED; cat >/dev/null'")
+            marker = b''
+            while b'\n' not in marker and len(marker) < 64:
+                size, data = channel.read(64)
+                if size <= 0:
                     break
-                status, written = channel.write(block)
-                if written != len(block) or status < 0:
-                    raise RuntimeError('Incomplete SSH upload')
-        channel.send_eof()
-        self.finish(channel, timeout=90)
+                marker += data
+            if marker != b'LOCKED\n':
+                raise RuntimeError('无法取得刷写锁，请确认没有其他安装器正在运行。')
+            yield
+        finally:
+            try:
+                channel.send_eof()
+                channel.close()
+            except Exception:
+                pass
+
+    def stream_file(self, source, command, timeout=180):
+        channel = self.session.open_session()
+        try:
+            channel.execute(command)
+            with source.open('rb') as stream:
+                for block in iter(lambda: stream.read(65536), b''):
+                    while block:
+                        status, written = channel.write(block)
+                        if status < 0 or not 0 < written <= len(block):
+                            raise RuntimeError('SSH 文件传输中断。')
+                        block = block[written:]
+            if channel.send_eof() != 0:
+                raise RuntimeError('SSH 文件传输未正常结束。')
+            return self.finish(channel, timeout=timeout).decode('utf-8', 'replace').strip()
+        except BaseException:
+            try:
+                channel.close()
+            except Exception:
+                pass
+            raise
 
     def close(self):
         try:
@@ -120,6 +151,52 @@ def md5s(client, paths):
     return result
 
 
+def format_mib(size):
+    return f'{size / (1024 ** 2):.2f} MiB'
+
+
+def print_flash_resources(client):
+    command = """awk '$1 == "MemTotal:" || $1 == "MemAvailable:" || $1 == "MemFree:" {
+    print $1, $2
+}' /proc/meminfo
+for path in /tmp /overlay /data; do
+    df -k "$path" 2>/dev/null | awk -v path="$path" '
+        END { if (NR > 1 && NF >= 5) print path, $(NF - 4), $(NF - 2) }
+    '
+done
+"""
+    try:
+        output = client.text(command, timeout=10)
+    except (OSError, RuntimeError) as exc:
+        print(f'路由器内存和文件系统空间读取失败。{exc}')
+        output = ''
+    resources = {}
+    for line in output.splitlines():
+        fields = line.split()
+        if not fields:
+            continue
+        key, *values = fields
+        expected_count = 2 if key.startswith('/') else 1
+        if len(values) == expected_count and all(value.isascii() and value.isdecimal() for value in values):
+            resources[key] = [format_mib(int(value) * 1024) for value in values]
+
+    unknown = '未报告'
+    total, = resources.get('MemTotal:', [unknown])
+    available, = resources.get('MemAvailable:', [unknown])
+    free, = resources.get('MemFree:', [unknown])
+    print(f'路由器内存  总量 {total}  可用 {available}  空闲 {free}')
+    for path in ('/tmp', '/overlay', '/data'):
+        capacity, available = resources.get(path, [unknown, unknown])
+        print(f'路由器 {path}  总量 {capacity}  可用 {available}')
+    print('完整镜像分块传输，路由器内存和文件系统读数用于排查。')
+    try:
+        backup_free = format_mib(shutil.disk_usage(BACKUPS.parent).free)
+    except OSError as exc:
+        print(f'电脑备份目录所在驱动器空间读取失败。{exc}')
+    else:
+        print(f'电脑备份目录所在驱动器  可用 {backup_free}')
+
+
 def inspect(client, manifest, strict_boot_slot=True):
     parts = {}
     for line in client.text('cat /proc/mtd').splitlines():
@@ -128,8 +205,15 @@ def inspect(client, manifest, strict_boot_slot=True):
             n, size, erase, name = match.groups()
             parts[name] = {'mtd': int(n), 'size': int(size, 16), 'erase': int(erase, 16)}
     for name in ['rootfs', 'rootfs_1']:
-        if name not in parts or parts[name]['size'] != 0x02400000 or parts[name]['erase'] != PEB:
-            raise RuntimeError('This router has not been converted to the expected RA81 partition layout')
+        part = parts.get(name)
+        if part is None:
+            raise RuntimeError(f'分区布局不匹配，找不到 {name}。')
+        if part['size'] != 0x02400000 or part['erase'] != PEB:
+            raise RuntimeError(
+                f'{name}（mtd{part["mtd"]}）分区布局不匹配，'
+                f'容量 {format_mib(part["size"])}，擦除块 {part["erase"] // 1024} KiB。'
+                f'RA81 预期容量 36 MiB，擦除块 {PEB // 1024} KiB。'
+            )
     version = client.text('cat /usr/share/xiaoqiang/xiaoqiang_version')
     if not re.search(r"option\s+HARDWARE\s+['\"]?RA81\b", version):
         raise RuntimeError('Expected running RA81 firmware')
@@ -232,24 +316,35 @@ def verify(client, manifest):
 
 
 def plan_flash(client, manifest, image):
+    print_flash_resources(client)
+    image_size = image.stat().st_size
+    print(f'完整镜像大小  {format_mib(image_size)}')
     info = inspect(client, manifest)
-    if client.text('uci -q get xiaoqiang.common.INITTED || true') != 'YES':
-        raise RuntimeError('Complete the AX3000 web setup before enabling SSH and installing this package')
     target = 1 - info['active_slot']
     name = 'rootfs' if target == 0 else 'rootfs_1'
     part = info['parts'][name]
-    if image.stat().st_size > part['size'] - 8 * PEB:
-        raise RuntimeError('Insufficient partition margin')
+    margin = part['size'] - image_size
+    required_margin = 8 * PEB
+    print(f'当前槽 {info["active_slot"]}  目标槽 {target}（{name} / mtd{part["mtd"]}）')
+    print(f'目标分区  容量 {format_mib(part["size"])}  '
+          f'容量减镜像 {format_mib(margin)}  至少预留 {format_mib(required_margin)}')
+    if client.text('uci -q get xiaoqiang.common.INITTED || true') != 'YES':
+        raise RuntimeError('Complete the AX3000 web setup before enabling SSH and installing this package')
+    if margin < required_margin:
+        raise RuntimeError('目标分区容量不足，无法同时容纳镜像并满足预留空间。')
     attached = client.text('for cmcc_u in /sys/class/ubi/ubi[0-9]*; do '
                            '[ ! -f "$cmcc_u/mtd_num" ] || cat "$cmcc_u/mtd_num"; done')
-    if str(part['mtd']) in attached.split():
+    target_attached = str(part['mtd']) in attached.split()
+    print('目标分区 UBI 状态  ' + ('已挂接' if target_attached else '未挂接'))
+    if target_attached:
         raise RuntimeError('The intended inactive slot is attached as a UBI device')
     bad = client.text('cat /sys/class/mtd/mtd%d/bad_blocks' % part['mtd'])
+    print(f'目标分区坏块数  {bad or "未报告"}')
     if bad != '0':
         raise RuntimeError('Inactive slot has bad blocks; this conservative raw-readback installer will not proceed')
-    available = client.text("awk '$1==\"MemAvailable:\" {print $2}' /proc/meminfo")
-    if not available.isdigit() or int(available) * 1024 < image.stat().st_size + 12 * 1024 * 1024:
-        raise RuntimeError('Insufficient available RAM for the staged firmware')
+    usage = client.text('mtd -h 2>&1 || true')
+    if not re.search(r'(?m)^\s*write <imagefile>\|-\s+[^\n]*stdin', usage):
+        raise RuntimeError('设备的 mtd 工具未报告支持从标准输入刷写。')
     return info, target, name, part
 
 
@@ -274,27 +369,24 @@ def flash(client, host, manifest, image):
             raise RuntimeError('Calibration backup mismatch')
     (folder / 'config.tar.gz').write_bytes(client.run(
         'tar -czf - /etc/config/firewall /etc/config/wireless /etc/config/qcacfg80211'))
-    remote = '/tmp/ra81-cmcc-' + manifest['image_sha256'][:12]
-    client.run('mkdir -p ' + shlex.quote(remote))
-    remote_image = remote + '/firmware.ubi'
-    client.upload(image, remote_image)
-    if md5s(client, [remote_image])[remote_image] != manifest['image_md5']:
-        raise RuntimeError('Uploaded firmware checksum mismatch')
-    print('Writing inactive slot %s (mtd%d); current slot %s stays intact.' %
-          (name, part['mtd'], info['active_name']))
+    print('正在分块写入备用槽 %s（mtd%d）。' % (name, part['mtd']), flush=True)
     count = image.stat().st_size // PEB
     script = '''set -e
 [ "$(nvram get flag_boot_rootfs)" = "{active}" ]
-mtd -e {part} write {image} {part}
+[ "$(cat /sys/class/mtd/mtd{number}/name)" = {part} ]
+for cmcc_ubi in /sys/class/ubi/ubi[0-9]*/mtd_num; do
+    [ ! -e "$cmcc_ubi" ] || [ "$(cat "$cmcc_ubi")" != "{number}" ] || exit 1
+done
+mtd -q -q -e {part} write - {part}
 sync
 cmcc_sum=$(dd if=/dev/mtd{number}ro bs=131072 count={count} 2>/dev/null | md5sum)
 [ "${{cmcc_sum%% *}}" = "{md5}" ] || {{ echo 'Readback mismatch; boot slot was NOT changed' >&2; exit 1; }}
 echo 'FLASH_READBACK_VERIFIED'
-'''.format(active=info['active_slot'], part=shlex.quote(name), image=shlex.quote(remote_image),
+'''.format(active=info['active_slot'], part=shlex.quote(name),
            number=part['mtd'], count=count, md5=manifest['image_md5'])
-    result = client.text(script, timeout=180)
+    result = client.stream_file(image, script)
     print(result)
-    if 'FLASH_READBACK_VERIFIED' not in result:
+    if 'FLASH_READBACK_VERIFIED' not in result.splitlines():
         raise RuntimeError('Missing explicit readback-success marker; boot slot was not changed')
     if md5s(client, sorted(info['critical_md5'])) != info['critical_md5']:
         raise RuntimeError('ART/bdata changed unexpectedly; boot slot was not changed')
@@ -388,7 +480,7 @@ def wait_for_verification(host, password, port, manifest, old_boot, expected_fin
             if client is not None:
                 raise
             if 'Authentication' in type(exc).__name__:
-                raise RuntimeError('重启后 SSH 认证失败。恢复已有的 SSH 访问后，从同一入口选择「3. 核验当前适配」。') from exc
+                raise RuntimeError('重启后 SSH 认证失败。恢复已有的 SSH 访问后，选择「4. 核验已安装的完整系统」。') from exc
         finally:
             if client is not None:
                 client.close()
@@ -408,7 +500,8 @@ def install(client, host, password, port, manifest, image):
             return verify(client, manifest)
     old_boot = client.text('cat /proc/sys/kernel/random/boot_id')
     fingerprint = client.fingerprint
-    state, folder = flash(client, host, manifest, image)
+    with client.flash_lock():
+        state, folder = flash(client, host, manifest, image)
     client.close()
     print('正在等待路由器重启，窗口会自动继续核验。', flush=True)
     verified = wait_for_verification(host, password, port, manifest, old_boot, fingerprint)
@@ -418,42 +511,113 @@ def install(client, host, password, port, manifest, image):
     return verified
 
 
+def apply_persistent_patch(client, manifest):
+    script = BASE / 'persistent-bdf.sh'
+    data = script.read_bytes()
+    if hashlib.sha256(data).hexdigest() != manifest['persistent_patch_sha256']:
+        raise RuntimeError('持久补丁文件校验失败，请重新解压。')
+    print('正在核对路由器现有的 RA81 系统卷。', flush=True)
+    # A closed SSH stdin can also mean an interrupted upload. Check the
+    # complete script on the router before executing any part of it.
+    command = '''set -e
+umask 077
+patch_path=$(mktemp /tmp/ra81-cmcc-patch.XXXXXX)
+trap 'rm -f "$patch_path"' EXIT
+cat > "$patch_path"
+patch_sum=$(md5sum "$patch_path")
+[ "${{patch_sum%% *}}" = "{digest}" ] || {{ echo 'Persistent patch transfer checksum mismatch' >&2; exit 1; }}
+sh "$patch_path"
+'''.format(digest=hashlib.md5(data).hexdigest())
+    output = client.stream_file(script, command, timeout=240)
+    print(output)
+    if 'Persistent patch installed and verified.' in output:
+        print('安装成功，请正常重启。重启后可再选「2. 安装或核验持久补丁」。')
+    elif 'Verified persistent CMCC patch in the running system volume.' in output:
+        print('已核验当前运行的系统卷含有持久补丁。')
+    else:
+        raise RuntimeError('安装器没有收到持久补丁的校验成功标记。')
+
+
 def choose_action():
-    print('\nCR8808 M79 A / AX3000 固件 CMCC 无线适配包')
+    print('\nCR8808 M79 A / RA81 1.0.68 集合安装包')
     print('请先完成 AX3000 初始化，并确认路由器的 LAN SSH 可用。')
     print('如未开启，请使用设备支持的管理入口开启 LAN SSH，再输入路由器 IP 和 SSH 密码。')
-    print('1. 安装适配：自动检查、备份、刷写、重启、核验（默认）')
-    print('2. 仅做刷前检查，不改动路由器')
-    print('3. 核验当前已安装的适配')
-    print('4. 回退到本次刷写前保留的系统')
+    print('1. 刷入内置 CMCC 校准的完整系统')
+    print('2. 安装或核验持久补丁')
+    print('3. 检查完整系统的刷写条件')
+    print('4. 核验已安装的完整系统')
+    print('5. 回退完整系统刷写')
     print('0. 退出')
+    actions = {'0': 'exit', '1': 'flash', '2': 'patch', '3': 'check', '4': 'verify', '5': 'rollback'}
     while True:
-        choice = input('选择操作 [1]：').strip() or '1'
-        if choice in {'0', '1', '2', '3', '4'}:
-            return {'0': 'exit', '1': 'flash', '2': 'check', '3': 'verify', '4': 'rollback'}[choice]
-        print('请输入 0、1、2、3 或 4。')
+        choice = input('选择操作：').strip()
+        if choice in actions:
+            return actions[choice]
+        print('请输入 0 至 5。')
 
 
-def connect_interactively(host, port):
+def run_action(action, args, *, interactive=False):
+    if action == 'patch':
+        manifest = json.loads((BASE / 'manifest.json').read_text(encoding='utf-8'))
+    else:
+        manifest, image = load_image()
+        print('Build:', manifest['build_id'])
+        print('Image SHA256:', manifest['image_sha256'])
+    if interactive:
+        args.host = input('路由器 IP [%s]：' % args.host).strip() or args.host
+    password = (os.environ[args.password_env] if args.password_env
+                else getpass.getpass('路由器 SSH 密码：'))
+    if not password:
+        raise RuntimeError('请输入当前 SSH 密码。')
+    try:
+        client = SSH(args.host, password, args.port)
+    except AuthenticationError as exc:
+        raise RuntimeError('SSH 认证失败，请核对 root SSH 密码。') from exc
+    except OSError as exc:
+        raise RuntimeError('无法连接 %s:%d。请检查 LAN 接线、IP 和 SSH 状态。'
+                           % (args.host, args.port)) from exc
+    try:
+        print('SSH host key SHA256:' + client.fingerprint)
+        if action == 'flash':
+            install(client, args.host, password, args.port, manifest, image)
+        elif action == 'patch':
+            apply_persistent_patch(client, manifest)
+        elif action == 'verify':
+            verify(client, manifest)
+        elif action == 'rollback':
+            with client.flash_lock():
+                rollback(client, args.host, manifest)
+        else:
+            info, target, _, _ = plan_flash(client, manifest, image)
+            print('CHECK PASSED: running slot %d; test image would use slot %d.' %
+                  (info['active_slot'], target))
+            print('Read-only check only. No files uploaded, no flash/boot flags/configuration changed.')
+    finally:
+        client.close()
+
+
+def run_menu(args):
     while True:
-        host = input('路由器 IP [%s]：' % host).strip() or host
-        password = getpass.getpass('路由器 SSH 密码：')
-        if not password:
-            print('请输入当前 SSH 密码。')
-            continue
         try:
-            return host, password, SSH(host, password, port)
-        except AuthenticationError:
-            print('SSH 认证失败，请核对已有的 root 密码。')
-        except OSError:
-            print('无法连接 %s:%d。请检查 LAN 接线和 IP，确认设备的 LAN SSH 已开启后重试。' % (host, port))
-        if input('回车重试，输入 q 退出：').strip().lower() == 'q':
-            return None
+            action = choose_action()
+        except (EOFError, KeyboardInterrupt):
+            return
+        if action == 'exit':
+            return
+        try:
+            run_action(action, args, interactive=True)
+        except EOFError:
+            return
+        except KeyboardInterrupt:
+            print('\n操作已中断，返回主菜单。', file=sys.stderr)
+        except Exception as exc:
+            print(f'\n操作失败：{exc}', file=sys.stderr)
 
 
 def main():
-    if hasattr(sys.stdout, 'reconfigure'):
-        sys.stdout.reconfigure(encoding='utf-8', errors='replace')
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, 'reconfigure'):
+            stream.reconfigure(encoding='utf-8', errors='replace')
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--host', default='192.168.31.1')
     parser.add_argument('--port', default=22, type=int)
@@ -461,49 +625,17 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument('--check', action='store_true')
     modes.add_argument('--flash', action='store_true')
+    modes.add_argument('--patch', action='store_true', help='Apply or verify the persistent BDF patch')
     modes.add_argument('--verify', action='store_true')
     modes.add_argument('--rollback', action='store_true')
     modes.add_argument('--wizard', action='store_true', help='Show the single-entry operator menu')
     args = parser.parse_args()
-    interactive = args.wizard or not any((args.check, args.flash, args.verify, args.rollback))
-    action = choose_action() if interactive else (
-        'flash' if args.flash else 'verify' if args.verify else 'rollback' if args.rollback else 'check')
-    if action == 'exit':
+    if args.wizard or not any((args.check, args.flash, args.patch, args.verify, args.rollback)):
+        run_menu(args)
         return
-    manifest, image = load_image()
-    print('Build:', manifest['build_id'])
-    print('Image SHA256:', manifest['image_sha256'])
-    if args.password_env:
-        import os
-        password = os.environ[args.password_env]
-        if interactive:
-            args.host = input('路由器 IP [%s]：' % args.host).strip() or args.host
-        client = SSH(args.host, password, args.port)
-    elif interactive:
-        connected = connect_interactively(args.host, args.port)
-        if connected is None:
-            return
-        args.host, password, client = connected
-    else:
-        password = getpass.getpass('路由器 SSH 密码：')
-        if not password:
-            raise RuntimeError('请输入当前 SSH 密码。')
-        client = SSH(args.host, password, args.port)
-    try:
-        print('SSH host key SHA256:' + client.fingerprint)
-        if action == 'flash':
-            install(client, args.host, password, args.port, manifest, image)
-        elif action == 'verify':
-            verify(client, manifest)
-        elif action == 'rollback':
-            rollback(client, args.host, manifest)
-        else:
-            info, target, name, part = plan_flash(client, manifest, image)
-            print('CHECK PASSED: running slot %d; test image would use slot %d.' %
-                  (info['active_slot'], 1 - info['active_slot']))
-            print('Read-only check only. No files uploaded, no flash/boot flags/configuration changed.')
-    finally:
-        client.close()
+    action = ('flash' if args.flash else 'patch' if args.patch else 'verify' if args.verify
+              else 'rollback' if args.rollback else 'check')
+    run_action(action, args)
 
 
 if __name__ == '__main__':
